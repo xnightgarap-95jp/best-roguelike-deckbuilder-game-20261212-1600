@@ -1,198 +1,216 @@
-// Turn-based combat: energy, draw/discard piles, card resolution, enemy
-// intents and status effects. Every visible consequence is pushed to fx[]
-// so render.js can float damage numbers and shake what was hit.
-import { RUN } from './config.js';
-import { CARDS, ENEMIES } from './data.js';
-import { gainGold } from './state.js';
+// combat.js — the turn engine: energy, hand, block, statuses, enemy intents.
+// One rule the whole game hangs on: you always know what the enemy will do next,
+// so every loss is a plan that failed, never a surprise. Floaters are spawned here
+// so damage numbers land exactly where the hit did.
 
-export function startCombat(run, enemyIds, roomType) {
-  const enemies = enemyIds.map((id, i) => {
-    const def = ENEMIES[id];
-    return {
-      id, def, slot: i, hp: run.rng.int(def.hp[0], def.hp[1]), maxHp: 0,
-      block: 0, burn: 0, weak: 0, vuln: 0, strength: 0, moveIdx: 0, dead: false, flash: 0,
-    };
-  });
-  for (const e of enemies) e.maxHp = e.hp;
-  const combat = {
-    roomType, enemies, turn: 0, energy: 0, block: 0,
-    drawPile: run.rng.shuffle(run.deck), hand: [], discard: [], exhausted: [],
-    strength: 0, weak: 0, powers: [], playedThisTurn: 0, attacksThisTurn: 0,
-    firstAttackDone: false, over: false, won: false, fx: [], banner: '',
+import { CARDS, cardNeedsTarget } from "./cards.js";
+import { ENCOUNTERS, currentIntent, makeEnemy } from "./enemies.js";
+import { sfx } from "./audio.js";
+
+export function shuffled(list, rng) {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+export function startCombat(G, kind) {
+  const floor = G.floor + 1;
+  let ids;
+  if (kind === "boss") ids = ["drowned-archivist"];
+  else if (kind === "elite") ids = ["barnacle-brute"];
+  else ids = ENCOUNTERS[Math.floor(G.rng() * ENCOUNTERS.length)];
+  G.combat = {
+    kind, turn: 1, energy: 3, maxEnergy: 3,
+    drawPile: shuffled(G.deck, G.rng), hand: [], discard: [], exhaust: [],
+    enemies: ids.map((id) => makeEnemy(id, floor, G.rng)),
+    block: G.relics.includes("salt-charm") ? 6 : 0,
+    focus: G.relics.includes("gilded-quill") ? 1 : 0,
+    buoy: 0, weak: 0, burning: 0, selected: -1, over: false,
+    log: kind === "boss" ? "The Archivist opens your ledger." : "Read their intents. Spend ink well.",
   };
-  run.combat = combat;
-  if (run.relics.includes('compass')) combat.block += 4;
-  if (run.relics.includes('lens')) for (const e of enemies) e.vuln += 1;
-  beginPlayerTurn(run, true);
-  return combat;
+  drawCards(G, G.relics.includes("brass-compass") ? 6 : 5);
+  G.screen = "combat";
 }
 
-export function intentOf(enemy) {
-  return enemy.def.moves[enemy.moveIdx % enemy.def.moves.length];
-}
-
-/** Damage an intent will actually deal, after Strength and Weak. */
-export function intentDamage(enemy) {
-  const move = intentOf(enemy);
-  if (move.k !== 'attack') return 0;
-  const per = Math.max(0, move.v + enemy.strength);
-  return Math.floor((enemy.weak > 0 ? per * 0.75 : per)) * (move.hits ?? 1);
-}
-
-function drawCards(run, n) {
-  const c = run.combat;
+export function drawCards(G, n) {
+  const c = G.combat;
   for (let i = 0; i < n; i++) {
-    if (!c.drawPile.length) {
-      if (!c.discard.length) return;
-      c.drawPile = run.rng.shuffle(c.discard);
+    if (c.drawPile.length === 0) {
+      if (c.discard.length === 0) return;
+      c.drawPile = shuffled(c.discard, G.rng);
       c.discard = [];
+      floater(G, 150, 560, "reshuffle", "#7bd3ea", 17);
     }
     if (c.hand.length < 10) c.hand.push(c.drawPile.pop());
   }
 }
 
-export function beginPlayerTurn(run, first = false) {
-  const c = run.combat;
-  c.turn += 1;
-  c.energy = RUN.energy;
-  c.playedThisTurn = 0;
-  c.attacksThisTurn = 0;
-  if (!first) c.block = 0;
-  if (c.powers.includes('kiln')) for (const e of c.enemies) if (!e.dead) e.burn += 2;
-  drawCards(run, RUN.draw + (c.powers.includes('moonpull') ? 1 : 0)
-    + (first && run.relics.includes('tideglass') ? 1 : 0));
-  c.banner = first ? '' : `Turn ${c.turn}`;
+export function floater(G, x, y, text, color, size = 30) {
+  G.floaters.push({ x, y, text, color, size, born: performance.now() });
 }
 
-function fx(run, kind, slot, text, color) {
-  run.combat.fx.push({ kind, slot, text, color, t: 0 });
+// Enemy screen anchors, shared by render.js (drawing) and here (floaters).
+export function enemyAnchor(index, count) {
+  if (count === 1) return { x: 780, y: 318 };
+  if (count === 2) return { x: index === 0 ? 630 : 915, y: 318 };
+  return { x: 495 + index * 245, y: 318 };
 }
 
-function hurtEnemy(run, enemy, raw) {
-  const c = run.combat;
-  let dmg = Math.floor(raw * (enemy.vuln > 0 ? 1.5 : 1));
-  const blocked = Math.min(enemy.block, dmg);
+function damageEnemy(G, enemy, raw, index) {
+  const c = G.combat;
+  let amount = raw + c.focus;
+  if (c.weak > 0) amount = Math.floor(amount * 0.75);
+  if (enemy.soaked > 0) amount = Math.floor(amount * 1.5);
+  const blocked = Math.min(enemy.block, amount);
   enemy.block -= blocked;
-  dmg -= blocked;
-  enemy.hp -= dmg;
-  enemy.flash = 1;
-  run.stats.damageDealt += dmg;
-  fx(run, 'enemy', enemy.slot, blocked && !dmg ? 'Blocked' : `-${dmg}`, '#ffd166');
+  const dealt = amount - blocked;
+  enemy.hp -= dealt;
+  enemy.flash = 1; enemy.shake = 1;
+  const a = enemyAnchor(index, c.enemies.length);
+  floater(G, a.x + (G.rng() * 40 - 20), a.y - 118, blocked && !dealt ? `-${blocked} blocked` : `-${dealt}`,
+          enemy.soaked > 0 ? "#7bd3ea" : "#ffffff", dealt >= 15 ? 40 : 31);
+  sfx.hit();
   if (enemy.hp <= 0 && !enemy.dead) {
-    enemy.dead = true;
-    fx(run, 'enemy', enemy.slot, 'Sunk!', '#bfe8dd');
+    enemy.dead = true; enemy.hp = 0;
+    floater(G, a.x, a.y - 60, "SUNK!", "#ffc857", 34);
+    return true;
   }
-  if (c.enemies.every((e) => e.dead)) { c.over = true; c.won = true; }
+  return false;
 }
 
-function hurtPlayer(run, raw) {
-  const c = run.combat;
+export function playCard(G, handIndex, targetIndex) {
+  const c = G.combat;
+  if (!c || c.over) return false;
+  const id = c.hand[handIndex];
+  if (!id) return false;
+  const card = CARDS[id];
+  if (card.cost > c.energy) { c.log = "Not enough energy for " + card.name + "."; return false; }
+  const target = targetIndex >= 0 ? c.enemies[targetIndex] : null;
+  if (cardNeedsTarget(card) && (!target || target.dead)) { c.selected = handIndex; return false; }
+
+  c.energy -= card.cost;
+  c.hand.splice(handIndex, 1);
+  c.selected = -1;
+  const fx = card.fx;
+  sfx.playCard();
+
+  if (fx.block) { c.block += fx.block; floater(G, 300, 300, `+${fx.block} Block`, "#2ec4b6", 26); sfx.block(); }
+  if (fx.energy) { c.energy += fx.energy; floater(G, 118, 500, `+${fx.energy} Energy`, "#ffc857", 24); }
+  if (fx.focus) { c.focus += fx.focus; floater(G, 300, 260, `+${fx.focus} Focus`, "#ffc857", 26); }
+  if (fx.buoy) { c.buoy += fx.buoy; floater(G, 300, 260, "Buoy set", "#7bd3ea", 24); }
+  if (fx.heal) { G.hp = Math.min(G.maxHp, G.hp + fx.heal); floater(G, 300, 260, `+${fx.heal} HP`, "#8be28b", 26); }
+
+  let killed = false;
+  const hits = fx.hits || 1;
+  for (let h = 0; h < hits; h++) {
+    if (fx.damage && target && !target.dead) killed = damageEnemy(G, target, fx.damage, targetIndex) || killed;
+    if (fx.damageAll) c.enemies.forEach((e, i) => { if (!e.dead) killed = damageEnemy(G, e, fx.damageAll, i) || killed; });
+  }
+  if (target && !target.dead) {
+    if (fx.soaked) { target.soaked += fx.soaked; floater(G, enemyAnchor(targetIndex, c.enemies.length).x, 190, "SOAKED", "#7bd3ea", 24); }
+    if (fx.burning) { target.burning += fx.burning; floater(G, enemyAnchor(targetIndex, c.enemies.length).x, 190, `Burning ${target.burning}`, "#ff9f45", 24); sfx.burn(); }
+    if (fx.weak) { target.weak += fx.weak; floater(G, enemyAnchor(targetIndex, c.enemies.length).x, 190, "WEAK", "#c3a6ff", 24); }
+    if (fx.boil) {
+      const add = Math.max(3, target.burning);
+      target.burning += add;
+      floater(G, enemyAnchor(targetIndex, c.enemies.length).x, 180, `BOILED! Burning ${target.burning}`, "#ff9f45", 27);
+      sfx.burn();
+    }
+  }
+  if (fx.burningAll) c.enemies.forEach((e) => { if (!e.dead) e.burning += fx.burningAll; });
+  if (fx.killEnergy && killed) { c.energy += fx.killEnergy; floater(G, 118, 500, "+1 Energy (kill)", "#ffc857", 23); }
+  if (fx.draw) drawCards(G, fx.draw);
+
+  if (fx.exhaust) c.exhaust.push(id); else c.discard.push(id);
+  c.log = card.name + " played. Energy " + c.energy + "/" + c.maxEnergy + ".";
+  if (c.enemies.every((e) => e.dead)) winCombat(G);
+  return true;
+}
+
+function hurtPlayer(G, raw) {
+  const c = G.combat;
   const blocked = Math.min(c.block, raw);
   c.block -= blocked;
-  const dmg = raw - blocked;
-  run.hp -= dmg;
-  fx(run, 'player', 0, blocked && !dmg ? 'Blocked' : `-${dmg}`, '#ff8fa3');
-  if (run.hp <= 0) { run.hp = 0; c.over = true; c.won = false; }
+  const dealt = raw - blocked;
+  G.hp -= dealt;
+  G.heroFlash = 1; G.heroShake = 1;
+  floater(G, 300, 250, dealt > 0 ? `-${dealt} HP` : "BLOCKED!", dealt > 0 ? "#ff6b6b" : "#2ec4b6", 32);
+  if (dealt > 0) sfx.hurt(); else sfx.block();
 }
 
-/** Cards that need a chosen enemy before they resolve. */
-export const needsTarget = (def) => !def.aoe && (def.dmg !== undefined || def.burn || def.weak || def.vuln
-  || def.burnDouble || def.detonate) && !def.burnAll && !def.vulnAll;
-
-export function canPlay(run, inst) {
-  const c = run.combat;
-  return !c.over && CARDS[inst.id].cost <= c.energy;
-}
-
-/** Play hand[index] at enemies[targetSlot] (ignored for untargeted cards). */
-export function playCard(run, index, targetSlot = 0) {
-  const c = run.combat;
-  const inst = c.hand[index];
-  if (!inst || !canPlay(run, inst)) return false;
-  const def = CARDS[inst.id];
-  const target = c.enemies[targetSlot] && !c.enemies[targetSlot].dead
-    ? c.enemies[targetSlot] : c.enemies.find((e) => !e.dead);
-  c.energy -= def.cost;
-  c.hand.splice(index, 1);
-  const flow = c.playedThisTurn; // cards already played this turn, before this one
-  c.playedThisTurn += 1;
-  run.stats.cardsPlayed += 1;
-  if (def.type === 'attack') c.attacksThisTurn += 1;
-
-  if (def.block) c.block += def.block + (def.flowBlock && c.attacksThisTurn > 0 ? def.flowBlock : 0);
-  if (def.energy) c.energy += def.energy + (def.flowEnergy && flow >= 2 ? 1 : 0);
-  if (def.strength) c.strength += def.strength;
-  if (def.heal) { run.hp = Math.min(run.maxHp, run.hp + def.heal); fx(run, 'player', 0, `+${def.heal}`, '#8fe388'); }
-  if (def.gold) { gainGold(run, def.gold); fx(run, 'player', 0, `+${def.gold}g`, '#e8b34b'); }
-  if (def.power) c.powers.push(def.power);
-  if (def.selfWeak) c.weak += def.selfWeak;
-  if (c.powers.includes('bookmark') && def.type === 'skill') c.block += 2;
-
-  const targets = def.aoe || def.burnAll || def.vulnAll
-    ? c.enemies.filter((e) => !e.dead) : target ? [target] : [];
-  if (def.dmg !== undefined) {
-    let per = def.dmg + c.strength + (def.flowDmg && flow >= 2 ? def.flowDmg : 0);
-    if (c.weak > 0) per = Math.floor(per * 0.75);
-    for (let hit = 0; hit < (def.hits ?? 1); hit++) {
-      for (const e of targets) if (!e.dead) hurtEnemy(run, e, per);
-    }
-    if (run.relics.includes('kettle') && !c.firstAttackDone && target) target.burn += 2;
-    c.firstAttackDone = true;
-  }
-  for (const e of targets) {
-    if (e.dead) continue;
-    if (def.burn) e.burn += def.burn;
-    if (def.burnAll) e.burn += def.burnAll;
-    if (def.weak) e.weak += def.weak;
-    if (def.vuln) e.vuln += def.vuln;
-    if (def.vulnAll) e.vuln += def.vulnAll;
-  }
-  if (def.burnDouble && target) target.burn *= 2;
-  if (def.detonate && target && !target.dead) {
-    hurtEnemy(run, target, target.burn * def.detonate);
-    target.burn = 0;
-  }
-  if (def.draw) drawCards(run, def.draw);
-  if (def.discardRandom && c.hand.length) {
-    const [gone] = c.hand.splice(run.rng.int(0, c.hand.length - 1), 1);
-    c.discard.push(gone);
-  }
-  (def.exhaust || def.type === 'power' ? c.exhausted : c.discard).push(inst);
-  return true;
-}
-
-export function usePotion(run) {
-  const c = run.combat;
-  if (!c || c.over || run.potions <= 0) return false;
-  run.potions -= 1;
-  c.energy += 2;
-  drawCards(run, 2);
-  fx(run, 'player', 0, 'Tide Tonic!', '#7fc4c9');
-  return true;
-}
-
-/** Discard the hand, let Burn tick, then every living enemy acts on its intent. */
-export function endTurn(run) {
-  const c = run.combat;
-  if (c.over) return;
+export function endTurn(G) {
+  const c = G.combat;
+  if (!c || c.over) return;
+  sfx.turn();
   c.discard.push(...c.hand);
   c.hand = [];
+  c.selected = -1;
+
+  // Burning ticks before the enemy acts — a kill here cancels its intent.
+  c.enemies.forEach((e, i) => {
+    if (e.dead || e.burning <= 0) return;
+    const tick = e.burning + (G.relics.includes("ember-wick") ? 1 : 0);
+    e.hp -= tick;
+    const a = enemyAnchor(i, c.enemies.length);
+    floater(G, a.x, a.y - 130, `-${tick} burn`, "#ff9f45", 28);
+    e.burning = Math.max(0, e.burning - 1);
+    if (e.hp <= 0) { e.dead = true; e.hp = 0; floater(G, a.x, a.y - 70, "BURNED OUT!", "#ffc857", 30); }
+  });
+  if (c.enemies.every((e) => e.dead)) { winCombat(G); return; }
+
   for (const e of c.enemies) {
-    if (e.dead || c.over) continue;
-    if (e.burn > 0) { hurtEnemy(run, e, e.burn); e.burn = Math.max(0, e.burn - 1); }
-    if (e.dead || c.over) continue;
-    e.block = 0;
-    const move = intentOf(e);
-    e.moveIdx += 1;
-    if (move.k === 'attack') {
-      const per = Math.floor(Math.max(0, move.v + e.strength) * (e.weak > 0 ? 0.75 : 1));
-      for (let hit = 0; hit < (move.hits ?? 1); hit++) hurtPlayer(run, per);
-    } else if (move.k === 'block') e.block += move.v;
-    else if (move.k === 'buff') { e.strength += move.v; fx(run, 'enemy', e.slot, `+${move.v} Str`, '#e8b34b'); }
-    else if (move.k === 'debuff') { c.weak += move.v; fx(run, 'player', 0, 'Weak!', '#c9a8e8'); }
-    if (e.weak > 0) e.weak -= 1;
-    if (e.vuln > 0) e.vuln -= 1;
+    if (e.dead) continue;
+    e.block = 0; // last turn's armour crumbles before it acts again
+    const intent = currentIntent(e);
+    e.step++;
+    if (intent.kind === "attack") {
+      let per = intent.amount + e.strength;
+      if (e.weak > 0) per = Math.floor(per * 0.75);
+      for (let h = 0; h < (intent.hits || 1); h++) hurtPlayer(G, per);
+    } else if (intent.kind === "block") {
+      e.block += intent.amount;
+      floater(G, 790, 200, `${e.name} +${intent.amount} Block`, "#7bd3ea", 22);
+    } else if (intent.kind === "buff") {
+      e.strength += intent.amount;
+      floater(G, 790, 200, `${e.name} +${intent.amount} Strength`, "#ffc857", 22);
+    } else if (intent.kind === "hex") {
+      c.weak += 1;
+      floater(G, 300, 230, "You are WEAK", "#c3a6ff", 26);
+    } else if (intent.kind === "burn") {
+      c.burning += intent.amount;
+      floater(G, 300, 230, `You are Burning ${c.burning}`, "#ff9f45", 24);
+    }
+    if (e.soaked > 0) e.soaked--;
+    if (e.weak > 0) e.weak--;
   }
-  if (c.weak > 0) c.weak -= 1;
-  if (!c.over) beginPlayerTurn(run);
+
+  if (G.hp <= 0) { G.hp = 0; c.over = true; G.screen = "defeat"; sfx.lose(); return; }
+
+  // New turn: block fades, energy refills, hand redraws.
+  c.turn++;
+  c.block = c.buoy;
+  c.energy = c.maxEnergy;
+  if (c.burning > 0) { G.hp -= c.burning; floater(G, 300, 240, `-${c.burning} burn`, "#ff9f45", 26); c.burning--; }
+  if (c.weak > 0) c.weak--;
+  if (G.hp <= 0) { G.hp = 0; c.over = true; G.screen = "defeat"; sfx.lose(); return; }
+  drawCards(G, 5);
+  c.log = "Turn " + c.turn + ". Their intents have changed — re-read them.";
+}
+
+export function winCombat(G) {
+  const c = G.combat;
+  if (c.over) return;
+  c.over = true;
+  const gold = c.kind === "boss" ? 0 : c.kind === "elite" ? 55 + Math.floor(G.rng() * 25) : 18 + Math.floor(G.rng() * 18);
+  G.gold += gold;
+  if (G.relics.includes("paper-crane")) G.hp = Math.min(G.maxHp, G.hp + 3);
+  G.lastReward = { gold, kind: c.kind };
+  sfx.win(); sfx.coin();
+  if (c.kind === "boss") { G.screen = "victory"; return; }
+  G.rewardCards = shuffled(
+    Object.keys(CARDS).filter((id) => CARDS[id].rarity !== "starter"), G.rng).slice(0, 3);
+  G.screen = "reward";
 }
