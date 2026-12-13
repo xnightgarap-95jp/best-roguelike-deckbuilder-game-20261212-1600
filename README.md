@@ -1,63 +1,66 @@
-# Tidebound Ledger
+# Tideledger — a roguelike deckbuilder
 
 [![make.fun · best-roguelike-deckbuilder-game-20261212-1600](https://make.fun/badge/best-roguelike-deckbuilder-game-20261212-1600.svg)](https://make.fun/bounty/best-roguelike-deckbuilder-game-20261212-1600?utm_source=github&utm_medium=readme&utm_campaign=best-roguelike-deckbuilder-game-20261212-1600)
 [![make.fun rank](https://make.fun/badge/best-roguelike-deckbuilder-game-20261212-1600/xnightgarap-95jp/best-roguelike-deckbuilder-game-20261212-1600/rank.svg)](https://make.fun/bounty/best-roguelike-deckbuilder-game-20261212-1600/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-roguelike-deckbuilder-game-20261212-1600)
 [![make.fun reward](https://make.fun/badge/best-roguelike-deckbuilder-game-20261212-1600/xnightgarap-95jp/best-roguelike-deckbuilder-game-20261212-1600/reward.svg)](https://make.fun/bounty/best-roguelike-deckbuilder-game-20261212-1600?utm_source=github&utm_medium=readme&utm_campaign=best-roguelike-deckbuilder-game-20261212-1600)
 
-A complete roguelike deckbuilder in a drowned archive. You are the Cartographer:
-chart a branching map of nine flooded depths, read every enemy's exact intent,
-spend 3 energy a turn, and draft a deck before **The Sunken Index** reads you.
+Bounty: https://make.fun/bounty/best-roguelike-deckbuilder-game-20261212-1600
 
-![Combat: a five-card hand against two telegraphed intents](screenshots/1-combat.jpg)
+Chart the drowned road. Spend ink, not blood.
 
-## Play
+You are the Ink Cartographer, crossing a flooded causeway of nine floors.
+Every room is a choice on a branching map — battle, elite, shop, rest, event —
+and the road ends at the Drowned Archivist, who has already written your name
+in his ledger.
 
-Serve the folder and open the game — no build step, no network, no dependencies:
+## How it plays
+
+- **Map first.** Pick the next room; elites pay relics, rests and shops keep
+  you alive, and the boss waits at the top of every road.
+- **Read the intent.** Every enemy telegraphs its next move — ATTACK 11,
+  BLOCK 16, HEX: WEAK — before it lands. Every loss is a plan that failed.
+- **Spend energy.** Draw 5 cards, pay from a 3-energy counter, end the turn
+  when you mean it (button, `E`, or Space). Keys `1`–`9` play cards, `D`
+  opens your deck.
+- **Combine statuses.** Soaked foes take +50% damage; Burning ticks before
+  the enemy acts and can cancel its intent; Weak cuts attacks by a quarter.
+  Soak Jet → Crosscurrent, Ember Ink → Boiling Ink, Deep Breath → The Final
+  Page: the deck is a set of plans, not a pile of numbers.
+- **Grow by choice.** After each fight draft 1 of 3 cards (or skip — a thin
+  deck draws its best cards more often), win relics from elites, buy and
+  remove cards at the Salt Shop, heal or sharpen at a rest.
+
+20 cards, 6 enemy kinds with readable patterns, 6 relics, seeded runs
+(`?seed=1234`), WebAudio paper-and-brass sounds, zero network requests.
+
+## Run it
 
 ```sh
-node serve.ts            # then open http://localhost:8080/game/
+node serve.ts          # then open http://localhost:8080
 ```
 
-Or hand the entry in exactly as the grader does:
+Or serve `game/` with any static file server. No build step, no dependencies.
+
+## Hand it in
 
 ```sh
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-## How a run works
+`main.ts` (Node 22, standard library only) copies `game/` and `screenshots/`
+to the output directory and writes `dossier.json` via `vendor/makefun-game.ts`.
 
-- **Map** — nine rows of branching rooms: battles, elites (relic + richer draft),
-  rest alcoves, the Ferryman's stall, strange events, and the boss at depth 9.
-  Gold rings mark the rooms you can enter; the chart shows the road ahead.
-- **Combat** — draw 5, 3 energy, Block resets each turn. The bubble over each
-  enemy is its exact next move, and the banner totals incoming damage against
-  your Block, so every turn is a planning problem, not a dice roll.
-- **Three build threads** — *Ember* stacks Burn that ticks before enemies act
-  and can be doubled or detonated; *Tide* draws and refunds energy for long
-  turns; *Ink* applies Weak (damage −25%) and Vulnerable (damage taken +50%).
-  26 draftable cards, 6 relics, potions, shops with card removal.
-- **Seeded runs** — `?seed=1234` fixes the map, encounters, draws and drafts.
-  Same seed, same run; a new seed is a new descent.
+## Layout
 
-Controls: click cards and targets (or keys `1`–`9`), `E` ends the turn,
-`D` views the deck, `P` drinks a Tide Tonic, `M` mutes, `Esc` cancels.
-Sound is synthesized with WebAudio — there are no audio or image assets;
-every actor, card and room is drawn in code.
+- `game/src/cards.js` — every card and relic, as data
+- `game/src/enemies.js` — enemy kinds and their intent patterns
+- `game/src/map.js` — the branching nine-floor run map
+- `game/src/combat.js` — the turn engine: energy, block, statuses, intents
+- `game/src/render.js` — parchment cards, ink icons, hero and creatures
+- `game/src/screens.js` — combat, map, reward, shop, rest, event, end screens
+- `game/src/input.js` — mouse/keyboard mapped to the 1280×720 stage
+- `game/src/audio.js` — tiny WebAudio voices, no audio files
+- `game/src/main.js` — run state and screen flow
+- `screenshots/` — combat, map, reward and boss, rendered by the game itself
 
-## Source layout
-
-| File | Job |
-| --- | --- |
-| `game/src/data.js` | Card, enemy, relic and event tables (pure data) |
-| `game/src/state.js` | Run state, branching map generation, rewards/shops |
-| `game/src/combat.js` | Turn engine: energy, piles, intents, status effects |
-| `game/src/render.js` | Canvas art for every screen + click hitboxes |
-| `game/src/main.js` | Screen flow, room resolution, mouse/keyboard input |
-| `game/src/shots.js` | The four screenshot scenes, staged through real rules |
-| `game/src/audio.js` | WebAudio synth cues |
-| `game/src/random.js` | Seeded RNG shared by map, combat and drafts |
-| `game/src/config.js` | Stage size, palette, balance constants |
-
-Screenshots under `screenshots/` are real renders of the game's own code
-(`?shot=combat|map|reward|boss`). MIT licensed; all names, art and sounds are
-original to this entry.
+MIT licensed. Original idea, art, names and sounds.
